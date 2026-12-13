@@ -1,0 +1,9 @@
+ccxt
+yfinance
+pandas
+feedparser
+requests
+google-genai
+python-dotenv
+tzdata
+matplotlib

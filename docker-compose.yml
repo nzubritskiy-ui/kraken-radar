@@ -1,0 +1,13 @@
+services:
+  radar:
+    build: .
+    container_name: kraken-radar
+    restart: unless-stopped
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    env_file:
+      - .env
+    volumes:
+      - ./radar.py:/app/radar.py
+      - ./data:/app/data
