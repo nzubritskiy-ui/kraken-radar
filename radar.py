@@ -200,11 +200,17 @@ def esc(val) -> str:
 
 
 def r_price(val: float, ref_price: float) -> float:
-    if ref_price < 1:
-        return round(val, 4)
-    if ref_price < 10:
+    # --- FIXES V1 ---
+    if ref_price <= 0:
+        return val
+    if ref_price >= 10:
+        return round(val, 2)
+    if ref_price >= 1:
         return round(val, 3)
-    return round(val, 2)
+    if ref_price >= 0.01:
+        return round(val, 4)
+    exp = int(f"{ref_price:e}".split("e")[1])  # порядок числа: 3.7e-06 -> -6
+    return round(val, min(3 - exp, 14))  # 4 значущі цифри для дрібних токенів
 
 
 def clean_text(raw: str, max_len: int = 160) -> str:
@@ -1076,9 +1082,23 @@ def fetch_crypto_metrics(exchange, pair: str, name: str, tk_info: dict | None = 
         return None
 
 
+def yf_history_retry(ticker: str, retries: int = 3, **kwargs):
+    """yfinance.history із повтором, якщо кеш SQLite тимчасово заблокований паралельними потоками."""
+    last_exc = None
+    for attempt in range(retries):
+        try:
+            return yf.Ticker(ticker).history(**kwargs)
+        except Exception as exc:
+            last_exc = exc
+            if "locked" not in str(exc).lower():
+                raise
+            time.sleep(1.0 + attempt)
+    raise last_exc
+
+
 def fetch_stock_metrics(ticker: str, name: str, exchange_name: str = "") -> dict | None:
     try:
-        df = yf.Ticker(ticker).history(period="1y", interval="1d")
+        df = yf_history_retry(ticker, period="1y", interval="1d")
         if df.empty or len(df) < 56:
             return None
 
@@ -1450,12 +1470,32 @@ def send_telegram_payload(text: str, parse_mode: str | None = None) -> None:
         payload = {"chat_id": TELEGRAM_CHAT_ID, "text": chunk, "disable_web_page_preview": True}
         if parse_mode:
             payload["parse_mode"] = parse_mode
-        try:
-            r = requests.post(url, json=payload, timeout=15)
-            if not r.ok:
-                print(f"[ERROR] Telegram sendMessage failed: {r.status_code} {safe(r.text)}")
-        except Exception as exc:
-            print(f"[ERROR] Telegram sendMessage exception: {safe(exc)}")
+        for attempt in range(3):
+            try:
+                r = requests.post(url, json=payload, timeout=15)
+            except Exception as exc:
+                print(f"[WARN] Telegram sendMessage attempt {attempt + 1} failed: {safe(exc)}")
+                time.sleep(2 * (attempt + 1))
+                continue
+            if r.ok:
+                break
+            if r.status_code == 400 and "parse_mode" in payload:
+                print(f"[WARN] Telegram rejected HTML, resending as plain text: {safe(r.text)}")
+                plain = re.sub(r"<[^>]+>", "", html.unescape(chunk))
+                payload = {"chat_id": TELEGRAM_CHAT_ID, "text": plain, "disable_web_page_preview": True}
+                continue
+            if r.status_code == 429 or r.status_code >= 500:
+                wait = 3
+                try:
+                    wait = int((r.json().get("parameters") or {}).get("retry_after", 3))
+                except Exception:
+                    pass
+                time.sleep(min(max(wait, 1), 30))
+                continue
+            print(f"[ERROR] Telegram sendMessage failed: {r.status_code} {safe(r.text)}")
+            break
+        else:
+            print("[ERROR] Telegram sendMessage: усі спроби невдалі")
 
 
 def send_telegram_text(text: str) -> None:
