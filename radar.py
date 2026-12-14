@@ -5,11 +5,13 @@ import html
 import io
 import json
 import os
+import math
 import re
+import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -39,9 +41,16 @@ DATA_DIR = Path("/app/data")
 SEEN_FILE = DATA_DIR / "seen_news.json"
 JOURNAL_FILE = DATA_DIR / "journal.json"
 JOURNAL_CSV = DATA_DIR / "journal.csv"
+EVENTS_FILE = DATA_DIR / "events.json"
+SEC_TICKERS_FILE = DATA_DIR / "sec_company_tickers.json"
+
+# SEC просить User-Agent із контактом; можна задати свій у .env
+SEC_USER_AGENT = os.getenv("SEC_USER_AGENT", "").strip() or "KrakenRadarResearch/1.0 admin@example.com"
+JOURNAL_MAX_HOLD_DAYS = 14
 
 HEADERS = {"User-Agent": "KrakenRadarResearch/1.0 (personal-analytics@localhost)"}
 TV_HEADERS = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+BROWSER_HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 CRYPTO_ASSETS = [
     {"symbol": "BTC/EUR", "name": "Bitcoin", "query": '"Bitcoin" OR ("BTC" ETF)'},
@@ -137,18 +146,41 @@ TRUSTED_DOMAINS = (
     "site:coindesk.com OR site:theblock.co OR site:decrypt.co OR site:blockworks.co"
 )
 
-TRUSTED_YF_PUBLISHERS = {
-    "reuters", "bloomberg", "associated press", "ap", "wall street journal", "wsj",
-    "financial times", "cnbc", "barron's", "marketwatch", "yahoo finance",
-    "pr newswire", "business wire", "globenewswire", "sec", "fortune", "forbes",
-}
+# Збіг по цілих словах, щоб "ap" не ловив "Capital.com" тощо
+TRUSTED_YF_PUBLISHERS_RE = re.compile(
+    r"\b(?:reuters|bloomberg|associated press|ap|wall street journal|wsj|financial times|cnbc|"
+    r"barron'?s(?:\.com)?|marketwatch|yahoo finance(?: video)?|pr newswire|business wire|"
+    r"globenewswire|fortune|forbes|investor'?s business daily)\b",
+    re.I,
+)
+
+# Офіційні блоги проєктів = першоджерело (tier 0). Список перевірено: RSS віддає записи.
+# bases=None -> новина зіставляється з монетою за тикером/назвою в заголовку.
+OFFICIAL_PROJECT_FEEDS = [
+    ("Ethereum Foundation", "https://blog.ethereum.org/feed.xml", ["ETH"]),
+    ("Solana", "https://solana.com/news/rss.xml", ["SOL"]),
+    ("Sui", "https://blog.sui.io/rss/", ["SUI"]),
+    ("Kraken Blog", "https://blog.kraken.com/feed", None),
+]
 
 BLOCKED_KEYWORDS = [
     "price prediction", "could surge", "will skyrocket", "millionaire", "here's why",
     "reasons to buy", "stocks to buy", "motley fool", "coingape", "ambcrypto",
     "u.today", "newsbtc", "cryptopotato", "24/7 wall st", "investorplace", "zacks",
     "could hit", "next big", "top crypto to buy",
+    # сторінки-котирування, а не новини
+    "price today", "live price", "price index", "live chart", "converter",
+    "stock price, news, quote", "stock price and data", "stock price today", "interactive stock chart",
 ]
+
+# Додаткові назви для перевірки, що заголовок справді про актив
+ASSET_ALIASES = {
+    "BTC": ["Bitcoin"], "ETH": ["Ethereum", "Ether", "Glamsterdam"], "XRP": ["Ripple"],
+    "HBAR": ["Hedera"], "SOL": ["Solana"], "LINK": ["Chainlink"], "AVAX": ["Avalanche"],
+    "ADA": ["Cardano"], "GOOGL": ["Google", "Alphabet"], "META": ["Facebook", "Instagram", "WhatsApp"],
+    "SPY": ["S&P 500", "Federal Reserve", "Fed", "inflation", "stocks"],
+}
+NAME_SUFFIXES_RE = re.compile(r"\b(?:inc|corp|corporation|co|plc|ltd|holdings?|group|company|the|token|protocol|network)\b\.?", re.I)
 
 HIGH_SIGNAL_KEYWORDS = [
     "fomc", "federal reserve", "interest rate", "cpi", "inflation", "sec", "etf",
@@ -157,11 +189,19 @@ HIGH_SIGNAL_KEYWORDS = [
     "stablecoin", "upgrade", "testnet", "mainnet", "partnership", "downgrade", "tariff",
 ]
 
-DANGER_NEWS_WORDS = [
-    "hack", "exploit", "key-flaw", "signing flaw", "signing-software",
-    "shutdown", "delist", "bankrupt", "insolvency", "fraud", "stolen", "drained",
+# Цілі слова: "hack" не має ловити "hackathon", "shutdown" — урядовий shutdown
+DANGER_NEWS_PATTERNS = [
+    (re.compile(r"\bhack(?:ed|s|ers?)?\b"), "hack"),
+    (re.compile(r"\bexploit(?:ed|s)?\b"), "exploit"),
+    (re.compile(r"\bkey[- ]flaw\b|\bsigning[- ](?:flaw|software)\b"), "вразливість підпису"),
+    (re.compile(r"\bdelist(?:ed|ing|s)?\b"), "делістинг"),
+    (re.compile(r"\bbankrupt(?:cy)?\b|\binsolven(?:t|cy)\b"), "банкрутство"),
+    (re.compile(r"\bfraud\b"), "fraud"),
+    (re.compile(r"\bstolen\b|\bdrained\b"), "викрадення коштів"),
+    (re.compile(r"\b(?:network|chain|mainnet|blockchain) (?:halt(?:ed|s)?|outage|shutdown)\b"), "зупинка мережі"),
 ]
 SOFTWARE_PATCH_IGNORE = ["windows", "patch tuesday", "chrome", "ios", "macos", "edge", "office"]
+MACRO_EVENT_MARKERS = ("ЄЦБ", "ФРС", "FOMC", "CPI", "NFP")
 
 
 def safe(exc) -> str:
@@ -253,9 +293,12 @@ def load_journal() -> list[dict]:
 def save_journal(entries: list[dict]) -> None:
     try:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        trimmed = entries[-200:]
+        trimmed = entries[-300:]
         JOURNAL_FILE.write_text(json.dumps(trimmed, ensure_ascii=False, indent=2), encoding="utf-8")
-        fields = ["date", "id", "category", "status", "price", "entry", "sl", "tp", "currency", "ret_1d", "ret_3d", "ret_7d"]
+        fields = [
+            "date", "id", "category", "status", "basis", "price", "entry", "sl", "tp", "currency",
+            "ret_1d", "ret_3d", "ret_7d", "filled", "outcome", "outcome_pct",
+        ]
         with JOURNAL_CSV.open("w", encoding="utf-8-sig", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
             writer.writeheader()
@@ -280,33 +323,120 @@ def lookup_price_for_journal(item_id: str, category: str, current_metrics: dict[
     return None
 
 
+def fetch_candles_since(item_id: str, category: str, since_ts: float, exchange) -> pd.DataFrame | None:
+    """Годинні свічки після моменту сигналу: колонки ts (сек, UTC), high, low, close."""
+    try:
+        if category == "crypto":
+            ohlcv = exchange.fetch_ohlcv(item_id, timeframe="1h", since=int(since_ts * 1000), limit=720)
+            df = pd.DataFrame(ohlcv, columns=["ts", "open", "high", "low", "close", "volume"])
+            df["ts"] = df["ts"] / 1000.0
+        else:
+            # запас у 4 дні: якщо сигнал був у вихідні, вікно все одно не буде порожнім
+            start = (datetime.fromtimestamp(since_ts, tz=timezone.utc) - timedelta(days=4)).date().isoformat()
+            hist = yf_history_retry(item_id, start=start, interval="1h")
+            if hist.empty:
+                return None
+            df = pd.DataFrame({
+                "ts": [ix.timestamp() for ix in hist.index],
+                "high": hist["High"].values,
+                "low": hist["Low"].values,
+                "close": hist["Close"].values,
+            })
+        df = df[df["ts"] >= since_ts].reset_index(drop=True)
+        return df if not df.empty else None
+    except Exception as exc:
+        print(f"[WARN] Journal candles {item_id}: {safe(exc)}")
+        return None
+
+
+def evaluate_journal_row(row: dict, candles: pd.DataFrame | None, now_ts: float, fallback_price: float | None) -> None:
+    """Рахує дохідність за 1/3/7 днів на момент T+N (а не на момент перевірки)
+    і перевіряє евристичний план: чи виконався ліміт, що спрацювало першим — стоп чи ціль."""
+    ts = float(row.get("ts") or now_ts)
+    base_p = float(row.get("price") or 0)
+    rows_c = []
+    if candles is not None:
+        rows_c = [r for r in candles.itertuples(index=False) if r.ts <= ts + JOURNAL_MAX_HOLD_DAYS * 86400]
+
+    for days, key in ((1, "ret_1d"), (3, "ret_3d"), (7, "ret_7d")):
+        horizon = ts + days * 86400
+        if row.get(key) is not None or now_ts < horizon or base_p <= 0:
+            continue
+        upto = [r for r in rows_c if r.ts <= horizon]
+        px = float(upto[-1].close) if upto else fallback_price
+        if px:
+            row[key] = round((px / base_p - 1.0) * 100.0, 2)
+
+    if row.get("closed"):
+        return
+    entry, sl, tp = (float(row.get(k) or 0) for k in ("entry", "sl", "tp"))
+    if entry <= 0 or sl <= 0 or tp <= 0 or not rows_c:
+        row.setdefault("outcome", "WAIT")
+        if row.get("outcome") is None:
+            row["outcome"] = "WAIT"
+        if now_ts - ts > (JOURNAL_MAX_HOLD_DAYS + 1) * 86400:
+            row["closed"] = True
+        return
+
+    filled = False
+    outcome = None
+    for r in rows_c:
+        if not filled:
+            if r.low <= entry:
+                filled = True
+                if r.low <= sl:  # вхід і стоп в одній свічці — рахуємо консервативно як стоп
+                    outcome = "SL"
+                    break
+            continue
+        if r.low <= sl:  # стоп і ціль в одній свічці — теж консервативно стоп
+            outcome = "SL"
+            break
+        if r.high >= tp:
+            outcome = "TP"
+            break
+
+    expired = now_ts - ts >= JOURNAL_MAX_HOLD_DAYS * 86400
+    row["filled"] = filled
+    if outcome == "TP":
+        row.update(outcome="TP", outcome_pct=round((tp / entry - 1) * 100, 2), closed=True)
+    elif outcome == "SL":
+        row.update(outcome="SL", outcome_pct=round((sl / entry - 1) * 100, 2), closed=True)
+    elif not filled:
+        row.update(outcome="NO_FILL" if expired else "WAIT", outcome_pct=None, closed=expired)
+    else:
+        last = float(rows_c[-1].close)
+        row.update(outcome="EXPIRED" if expired else "OPEN", outcome_pct=round((last / entry - 1) * 100, 2), closed=expired)
+
+
 def update_and_log_journal(
     candidates: list[dict],
     all_metrics_by_id: dict[str, dict],
     kraken_tickers: dict,
+    exchange,
 ) -> list[dict]:
     entries = load_journal()
     now_ts = time.time()
     now_str = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
 
-    # 1. Оновлюємо результати за 1, 3 і 7 днів для попередніх сигналів
+    # 1. Оновлюємо незакриті сигнали: свічки тягнемо один раз на актив від найранішого сигналу
+    pending: dict[tuple[str, str], list[dict]] = {}
     for row in entries:
-        age_h = (now_ts - float(row.get("ts") or now_ts)) / 3600.0
-        need_1d = age_h >= 24.0 and row.get("ret_1d") is None
-        need_3d = age_h >= 72.0 and row.get("ret_3d") is None
-        need_7d = age_h >= 168.0 and row.get("ret_7d") is None
-        if not (need_1d or need_3d or need_7d):
+        needs_ret = any(row.get(k) is None for k in ("ret_1d", "ret_3d", "ret_7d"))
+        if row.get("closed") and not needs_ret:
             continue
-        cur_p = lookup_price_for_journal(row["id"], row.get("category", "crypto"), all_metrics_by_id, kraken_tickers)
-        base_p = float(row.get("price") or 0)
-        if cur_p and base_p > 0:
-            pct = round((cur_p / base_p - 1.0) * 100.0, 2)
-            if need_1d:
-                row["ret_1d"] = pct
-            if need_3d:
-                row["ret_3d"] = pct
-            if need_7d:
-                row["ret_7d"] = pct
+        if now_ts - float(row.get("ts") or now_ts) > 30 * 86400:
+            row["closed"] = True
+            continue
+        pending.setdefault((row["id"], row.get("category", "crypto")), []).append(row)
+
+    for (item_id, category), rows in pending.items():
+        since = min(float(r.get("ts") or now_ts) for r in rows)
+        candles = fetch_candles_since(item_id, category, since, exchange)
+        fallback = None
+        if candles is None:
+            fallback = lookup_price_for_journal(item_id, category, all_metrics_by_id, kraken_tickers)
+        for row in rows:
+            evaluate_journal_row(row, candles, now_ts, fallback)
 
     # 2. Додаємо нові активні кандидати (не частіше 1 разу за 20 год по одному активу)
     recent_cutoff = now_ts - 20 * 3600
@@ -321,6 +451,7 @@ def update_and_log_journal(
             "id": m["id"],
             "category": m["category"],
             "status": m["verdict"]["status"],
+            "basis": m["verdict"].get("basis", "ТЕХНІКА"),
             "price": m["price"],
             "entry": plan["entry"],
             "sl": plan["sl"],
@@ -329,6 +460,10 @@ def update_and_log_journal(
             "ret_1d": None,
             "ret_3d": None,
             "ret_7d": None,
+            "filled": False,
+            "outcome": "WAIT",
+            "outcome_pct": None,
+            "closed": False,
         })
         recently_logged.add(m["id"])
 
@@ -344,10 +479,31 @@ def format_journal_summary(entries: list[dict], limit: int = 5) -> str:
         d1 = f"1d:{row['ret_1d']:+.1f}%" if row.get("ret_1d") is not None else "1d:..."
         d3 = f"3d:{row['ret_3d']:+.1f}%" if row.get("ret_3d") is not None else "3d:..."
         d7 = f"7d:{row['ret_7d']:+.1f}%" if row.get("ret_7d") is not None else "7d:..."
+        outcome = row.get("outcome") or "?"
+        if row.get("outcome_pct") is not None:
+            outcome += f" {row['outcome_pct']:+.1f}%"
+        basis = row.get("basis") or "—"
         lines.append(
-            f"- {row['date']} | {row['id']} ({row['status']}) @ {row['price']} {row['currency']} -> {d1} | {d3} | {d7}"
+            f"- {row['date']} | {row['id']} [{basis}] @ {row['price']} {row['currency']} -> {d1} | {d3} | {d7} | план: {outcome}"
         )
     return "\n".join(lines)
+
+
+def journal_basis_stats(entries: list[dict]) -> list[str]:
+    """Результат евристичного плану за причиною сигналу: що реально працює."""
+    groups: dict[str, list[dict]] = {}
+    for e in entries:
+        groups.setdefault(e.get("basis") or "СТАРІ ЗАПИСИ", []).append(e)
+    lines = []
+    for basis, rows in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+        tp = sum(1 for r in rows if r.get("outcome") == "TP")
+        sl = sum(1 for r in rows if r.get("outcome") == "SL")
+        nofill = sum(1 for r in rows if r.get("outcome") == "NO_FILL")
+        open_n = sum(1 for r in rows if r.get("outcome") in ("OPEN", "WAIT"))
+        closed_pct = [r["outcome_pct"] for r in rows if r.get("outcome") in ("TP", "SL", "EXPIRED") and r.get("outcome_pct") is not None]
+        avg = f" | сер. результат {sum(closed_pct) / len(closed_pct):+.2f}%" if closed_pct else ""
+        lines.append(f"{basis}: сигналів {len(rows)} | ціль {tp} | стоп {sl} | не виконано {nofill} | відкрито {open_n}{avg}")
+    return lines
 
 
 def item_hash(title: str) -> str:
@@ -357,6 +513,8 @@ def item_hash(title: str) -> str:
 
 def is_spam(title: str, source: str = "") -> bool:
     blob = f"{title} {source}".lower()
+    if re.match(r"\s*convert [\d.,]+ ", title.lower()):  # сторінки-конвертери валют
+        return True
     return any(bad in blob for bad in BLOCKED_KEYWORDS)
 
 
@@ -365,15 +523,49 @@ def has_high_signal(title: str, summary: str = "") -> bool:
     return any(kw in blob for kw in HIGH_SIGNAL_KEYWORDS)
 
 
-def has_danger_news(news_items: list[dict]) -> str:
+def has_danger_news(news_items: list[dict], max_age_hours: float = 48.0) -> str:
+    """Блокує вхід лише за свіжими новинами з перевірених джерел (tier 0/1)."""
     for it in news_items:
+        if it.get("tier", 1) > 1:
+            continue
+        age_h = it.get("age_h")
+        if age_h is not None and age_h > max_age_hours:
+            continue
         blob = f"{it.get('title', '')} {it.get('summary', '')}".lower()
         if any(ig in blob for ig in SOFTWARE_PATCH_IGNORE):
             continue
-        for kw in DANGER_NEWS_WORDS:
-            if kw in blob:
-                return f"тривожна новина ({kw})"
+        for pattern, label in DANGER_NEWS_PATTERNS:
+            if pattern.search(blob):
+                return f"тривожна новина: {label} ({it.get('source') or 'джерело'})"
     return ""
+
+
+def age_label(age_h: float | None) -> str:
+    if age_h is None:
+        return "?"
+    if age_h < 1:
+        return f"{int(age_h * 60)}хв"
+    if age_h < 48:
+        return f"{int(age_h)}год"
+    return f"{int(age_h / 24)}дн"
+
+
+def safe_link(url: str | None) -> str:
+    url = (url or "").strip()
+    return url if url.startswith(("https://", "http://")) else ""
+
+
+def news_links_html(items: list[dict], limit: int = 3) -> str:
+    parts = []
+    for it in items[:limit]:
+        label = f"{it.get('source') or 'джерело'} {age_label(it.get('age_h'))}"
+        if it.get("tier", 1) == 0:
+            label = f"офіц. {label}"
+        elif it.get("tier", 1) >= 2:
+            label = f"{label} (неперев.)"
+        link = safe_link(it.get("link"))
+        parts.append(f'<a href="{esc(link)}">{esc(label)}</a>' if link else esc(label))
+    return " | ".join(parts)
 
 
 def parse_age_hours(entry) -> float | None:
@@ -405,7 +597,7 @@ def format_news_item(item: dict, seen: dict[str, float]) -> str:
     tag = "НОВЕ" if is_new else "РАНІШЕ"
     fresh = freshness_badge(item.get("age_h"))
     src = item.get("source") or "Source"
-    tier = "" if item.get("tier", 1) == 1 else " | Ширші ЗМІ"
+    tier = {0: " | ОФІЦІЙНО", 1: ""}.get(item.get("tier", 1), " | НЕПЕРЕВІРЕНО")
     summary = f" — {item['summary']}" if item.get("summary") else ""
     return f"[{tag} | {fresh} | {src}{tier}] {item['title']}{summary}"
 
@@ -505,57 +697,84 @@ def compute_final_verdict(
     early_reason: str = "",
     macro_days_near: int | None = None,
 ) -> dict:
+    """Пріоритет: 0 — теза росту зі звітів, 1 — технічний кандидат, 2 — ліміт на відкат / теза без входу,
+    3 — спостерігати, 4 — не входити. Технічні індикатори для тези визначають лише точку входу."""
     rsi = m["rsi"]
     chg = m["chg_short"]
     st = m["status"]
     plan = m["order_plan"]
     qv = plan.get("quote_vol_24h")
     spread = plan.get("spread_pct")
+    thesis = m.get("thesis") or {}
+    has_thesis = thesis.get("state") == "ріст"
+    thesis_against = thesis.get("state") == "проти"
+
+    def out(status: str, tag: str, show: bool, prio: int, basis: str = "ТЕХНІКА") -> dict:
+        if show and thesis.get("miss"):
+            tag += "; увага: останній звіт нижче прогнозу"
+        return {"status": status, "tag": tag, "show_order": show, "priority": prio, "basis": basis}
 
     danger = has_danger_news(news_items)
     if danger:
-        return {"status": "НЕ ВХОДИТИ", "tag": danger, "show_order": False, "priority": 4}
+        return out("НЕ ВХОДИТИ", danger, False, 4)
 
-    if rsi > 70.0:
-        return {"status": "НЕ ВХОДИТИ", "tag": f"перегріто (RSI {rsi})", "show_order": False, "priority": 4}
-
-    ev_warn = m.get("event_warn") or ""
-    if any(x in ev_warn for x in ("Звіт через 0", "Звіт через 1", "Звіт через 2")):
-        return {"status": "СПОСТЕРІГАТИ", "tag": f"скоро звіт ({ev_warn})", "show_order": False, "priority": 3}
+    earn_days = m.get("earn_days")
+    if earn_days is not None and 0 <= earn_days <= 2:
+        if has_thesis:
+            return out("ТЕЗА РОСТУ: ЧЕКАТИ ЗВІТ", f"звіт через {earn_days} дн., результат невідомий", False, 2, "ЗВІТ")
+        return out("СПОСТЕРІГАТИ", f"звіт через {earn_days} дн.", False, 3)
 
     today_date = datetime.now(TZ).date()
     for d_str, ev_label in ASSET_EVENT_BLOCKS.get(m["id"], []):
         try:
             days_ev = (datetime.strptime(d_str, "%Y-%m-%d").date() - today_date).days
             if 0 <= days_ev <= 2:
-                return {"status": "СПОСТЕРІГАТИ", "tag": f"{ev_label} через {days_ev} дн.", "show_order": False, "priority": 3}
+                return out("СПОСТЕРІГАТИ", f"{ev_label} через {days_ev} дн.", False, 3)
         except ValueError:
             pass
 
     if m["category"] == "crypto" and qv is not None and qv < 60_000:
-        return {"status": "СПОСТЕРІГАТИ", "tag": f"тонкий стакан (~{int(qv/1000)}k EUR/24h)", "show_order": False, "priority": 3}
+        return out("СПОСТЕРІГАТИ", f"тонкий стакан (~{int(qv/1000)}k EUR/24h)", False, 3)
 
     if spread is not None and spread > 0.8:
-        return {"status": "СПОСТЕРІГАТИ", "tag": f"високий спред {spread}%", "show_order": False, "priority": 3}
+        return out("СПОСТЕРІГАТИ", f"високий спред {spread}%", False, 3)
+
+    if has_thesis:
+        kind = thesis.get("kind") or "ЗВІТ"
+        if "СЛАБКИЙ / СПАДНИЙ ФОН" in st:
+            return out("ТЕЗА РОСТУ: ЧЕКАТИ РОЗВОРОТУ", f"{kind}; ціна нижче EMA20/50", False, 2, kind)
+        if macro_days_near is not None and macro_days_near <= 1:
+            return out("ТЕЗА РОСТУ: СПОСТЕРІГАТИ", f"{kind}; макро-подія сьогодні/завтра", False, 2, kind)
+        if rsi > 70.0 or chg >= 6.0:
+            return out("ТЕЗА РОСТУ: ЛІМІТ НА ВІДКАТ", f"{kind}; після стрибка вхід лише дешевше", True, 0, kind)
+        return out("ТЕЗА РОСТУ: ЛІМІТ-ОРДЕР", kind, True, 0, kind)
+
+    if rsi > 70.0:
+        return out("НЕ ВХОДИТИ", f"перегріто (RSI {rsi})", False, 4)
 
     if "СЛАБКИЙ / СПАДНИЙ ФОН" in st or "ПЕРЕПРОДАНО" in st:
-        return {"status": "НЕ ВХОДИТИ", "tag": "спадний тренд (ціна нижче EMA20/50)", "show_order": False, "priority": 4}
+        return out("НЕ ВХОДИТИ", "спадний тренд (ціна нижче EMA20/50)", False, 4)
 
     if macro_days_near is not None and macro_days_near <= 1:
-        return {"status": "СПОСТЕРІГАТИ", "tag": "макро-подія сьогодні/завтра", "show_order": False, "priority": 3}
+        return out("СПОСТЕРІГАТИ", "макро-подія сьогодні/завтра", False, 3)
 
-    is_tv_bull = tv_item and tv_item.get("tv_label") in ("STRONG_BUY", "BUY")
+    is_tv_bull = bool(tv_item and tv_item.get("tv_label") in ("STRONG_BUY", "BUY"))
+    tech_signal = bool(early_reason or "ЗДОРОВИЙ" in st or "ПРОБУДЖЕННЯ" in st or is_tv_bull)
+    basis = "РАННІЙ" if early_reason else ("ТЕХНІКА" if ("ЗДОРОВИЙ" in st or "ПРОБУДЖЕННЯ" in st) else "TV")
+
+    if tech_signal and thesis_against:
+        return out("СПОСТЕРІГАТИ", "техніка є, але звіти/прогнози проти", False, 3)
 
     if chg >= 6.0 or rsi >= 60.0:
-        if is_tv_bull or "ЗДОРОВИЙ" in st or "ПРОБУДЖЕННЯ" in st or early_reason:
-            return {"status": "ЛІМІТ НА ВІДКАТ", "tag": "ріст уже був, вхід лише дешевше", "show_order": True, "priority": 2}
-        return {"status": "СПОСТЕРІГАТИ", "tag": "перегріто без сильного сигналу", "show_order": False, "priority": 3}
+        if tech_signal:
+            return out("ЛІМІТ НА ВІДКАТ", "ріст уже був, вхід лише дешевше", True, 2, basis)
+        return out("СПОСТЕРІГАТИ", "перегріто без сильного сигналу", False, 3)
 
-    if early_reason or "ЗДОРОВИЙ ВІДКАТ" in st or "ПРОБУДЖЕННЯ" in st or is_tv_bull:
+    if tech_signal:
         tag = early_reason or (f"TV {tv_item['tv_label']}" if is_tv_bull else st.split(" (")[0])
-        return {"status": "КАНДИДАТ: ЛІМІТ-ОРДЕР", "tag": tag, "show_order": True, "priority": 1}
+        return out("КАНДИДАТ: ЛІМІТ-ОРДЕР", tag, True, 1, basis)
 
-    return {"status": "СПОСТЕРІГАТИ", "tag": "боковик без тригера", "show_order": False, "priority": 3}
+    return out("СПОСТЕРІГАТИ", "боковик без тригера", False, 3)
 
 
 def fetch_tv_strong_buy_stocks(limit: int = 10) -> tuple[list[dict], str]:
@@ -792,19 +1011,38 @@ def fetch_polymarket_odds() -> list[str]:
     return results[:8]
 
 
-def get_upcoming_events(days_ahead: int = 21) -> tuple[list[str], int | None]:
+def load_scheduled_events() -> list[tuple[str, str]]:
+    """Вбудований календар + data/events.json ([["2027-04-01", "опис"], ...] або [{"date":..,"desc":..}])."""
+    events = list(SCHEDULED_EVENTS)
+    try:
+        if EVENTS_FILE.exists():
+            for it in json.loads(EVENTS_FILE.read_text(encoding="utf-8")):
+                d_str, desc = (it.get("date"), it.get("desc")) if isinstance(it, dict) else (it[0], it[1])
+                datetime.strptime(str(d_str), "%Y-%m-%d")
+                events.append((str(d_str), str(desc)))
+    except Exception as exc:
+        print(f"[WARN] events.json error: {safe(exc)}")
+    return sorted(set(events))
+
+
+def get_upcoming_events(days_ahead: int = 21) -> tuple[list[str], int | None, str]:
     today = datetime.now(TZ).date()
     alerts = []
     nearest_macro_days = None
-    for date_str, desc in SCHEDULED_EVENTS:
+    events = load_scheduled_events()
+    for date_str, desc in events:
         ev_date = datetime.strptime(date_str, "%Y-%m-%d").date()
         days_left = (ev_date - today).days
         if 0 <= days_left <= days_ahead:
             when = "СЬОГОДНІ" if days_left == 0 else ("ЗАВТРА" if days_left == 1 else f"через {days_left} дн.")
             alerts.append(f"{date_str} ({when}): {desc}")
-            if ("ЄЦБ" in desc or "ФРС" in desc or "CPI" in desc) and (nearest_macro_days is None or days_left < nearest_macro_days):
+            if any(mk in desc for mk in MACRO_EVENT_MARKERS) and (nearest_macro_days is None or days_left < nearest_macro_days):
                 nearest_macro_days = days_left
-    return alerts, nearest_macro_days
+    stale_warn = ""
+    last_date = max((datetime.strptime(d, "%Y-%m-%d").date() for d, _ in events), default=today)
+    if (last_date - today).days < days_ahead:
+        stale_warn = f"Календар подій закінчується {last_date}: додайте нові дати в data/events.json"
+    return alerts, nearest_macro_days, stale_warn
 
 
 def fetch_official_macro_news(max_age_hours: float = 72.0) -> list[dict]:
@@ -823,11 +1061,78 @@ def fetch_official_macro_news(max_age_hours: float = 72.0) -> list[dict]:
                 if age_h is not None and age_h > max_age_hours:
                     continue
                 summary = clean_text(getattr(entry, "summary", "") or getattr(entry, "description", ""), 140)
-                items.append({"title": title, "summary": summary, "source": source_name, "age_h": age_h, "tier": 1})
+                items.append({
+                    "title": title, "summary": summary, "source": source_name, "age_h": age_h, "tier": 1,
+                    "link": safe_link(getattr(entry, "link", "")),
+                })
         except Exception as exc:
             print(f"[WARN] Official feed error ({source_name}): {safe(exc)}")
     items.sort(key=lambda x: (0 if has_high_signal(x["title"], x["summary"]) else 1, x["age_h"] if x["age_h"] is not None else 999))
     return items[:10]
+
+
+def fetch_official_project_news(max_age_hours: float = 168.0) -> list[dict]:
+    """Офіційні блоги проєктів (tier 0). Блоги пишуть рідше за ЗМІ, тому вікно 7 днів."""
+    items = []
+    for source_name, url, bases in OFFICIAL_PROJECT_FEEDS:
+        try:
+            resp = requests.get(url, timeout=10, headers=BROWSER_HEADERS)
+            if not resp.ok:
+                print(f"[WARN] Project feed {source_name}: HTTP {resp.status_code}")
+                continue
+            feed = feedparser.parse(resp.text)
+            for entry in feed.entries[:15]:
+                title = clean_text(getattr(entry, "title", ""), 180)
+                if not title:
+                    continue
+                age_h = parse_age_hours(entry)
+                if age_h is None or age_h > max_age_hours:
+                    continue
+                items.append({
+                    "title": title,
+                    "summary": clean_text(getattr(entry, "summary", "") or "", 140),
+                    "source": source_name,
+                    "age_h": age_h,
+                    "tier": 0,
+                    "link": safe_link(getattr(entry, "link", "")),
+                    "bases": bases,
+                })
+        except Exception as exc:
+            print(f"[WARN] Project feed error ({source_name}): {safe(exc)}")
+    return items
+
+
+def title_mentions_asset(title: str, base: str, name: str) -> bool:
+    """Заголовок справді про актив: тикер (з урахуванням регістру), основне слово назви або відомий синонім.
+    Відсікає збіги на кшталт TRUST -> 'bond market trust' або NEAR -> 'near-term'."""
+    if re.search(rf"(?<![A-Za-z0-9]){re.escape(base)}(?![A-Za-z0-9])", title):
+        return True
+    words = [w for w in re.split(r"[\s,()/]+", NAME_SUFFIXES_RE.sub(" ", name or "")) if len(w) >= 3]
+    if words and words[0].upper() != base.upper() and re.search(rf"\b{re.escape(words[0])}\b", title, re.I):
+        return True
+    return any(re.search(rf"\b{re.escape(a)}\b", title, re.I) for a in ASSET_ALIASES.get(base, []))
+
+
+def filter_relevant(items: list[dict], base: str, name: str) -> list[dict]:
+    return [it for it in items if title_mentions_asset(it["title"], base, name)]
+
+
+def crypto_news_queries(name: str, base: str) -> tuple[str, str]:
+    if name and name.lower() != base.lower():
+        return f'"{name}" OR ("{base}" crypto)', f'"{name}" crypto'
+    return f'"{base}" (crypto OR token OR blockchain)', f'"{base}" crypto'
+
+
+def match_project_news(items: list[dict], base: str, name: str) -> list[dict]:
+    out = []
+    for it in items:
+        bases = it.get("bases")
+        if bases is not None:
+            if base in bases:
+                out.append(it)
+        elif title_mentions_asset(it["title"], base, name):
+            out.append(it)
+    return out
 
 
 def fetch_google_news(query: str, trusted_only: bool = True, limit: int = 3, max_age_hours: float = 72.0, raw_mode: bool = False) -> list[dict]:
@@ -861,7 +1166,8 @@ def fetch_google_news(query: str, trusted_only: bool = True, limit: int = 3, max
                 "summary": "",
                 "source": source.strip() or ("Tier-1" if trusted_only else "Web"),
                 "age_h": age_h,
-                "tier": 1 if trusted_only else 2,
+                "tier": 1 if (trusted_only and not raw_mode) else 2,
+                "link": safe_link(getattr(entry, "link", "")),
             })
             if len(items) >= limit:
                 break
@@ -883,7 +1189,7 @@ def fetch_stock_yf_trusted_news(ticker: str, limit: int = 3, max_age_hours: floa
             provider = ((content.get("provider") or {}).get("displayName") or raw.get("publisher") or "").strip()
             if is_spam(title, provider):
                 continue
-            if not any(p in provider.lower() for p in TRUSTED_YF_PUBLISHERS):
+            if not TRUSTED_YF_PUBLISHERS_RE.search(provider):
                 continue
             age_h = None
             pub_date = content.get("pubDate")
@@ -898,7 +1204,12 @@ def fetch_stock_yf_trusted_news(ticker: str, limit: int = 3, max_age_hours: floa
             if age_h is not None and age_h > max_age_hours:
                 continue
             summary = clean_text(content.get("summary") or "", 130)
-            items.append({"title": title, "summary": summary, "source": provider or "Yahoo/Wire", "age_h": age_h, "tier": 1})
+            link = safe_link(
+                (content.get("canonicalUrl") or {}).get("url")
+                or (content.get("clickThroughUrl") or {}).get("url")
+                or raw.get("link")
+            )
+            items.append({"title": title, "summary": summary, "source": provider or "Yahoo/Wire", "age_h": age_h, "tier": 1, "link": link})
             if len(items) >= limit:
                 break
     except Exception:
@@ -906,36 +1217,39 @@ def fetch_stock_yf_trusted_news(ticker: str, limit: int = 3, max_age_hours: floa
     return items
 
 
-def get_stock_calendar_note(ticker: str) -> str:
+def get_stock_calendar_note(ticker: str) -> tuple[str, int | None]:
+    """Повертає (примітка, днів до найближчого звіту або None)."""
     try:
         cal = yf.Ticker(ticker).calendar
         if not isinstance(cal, dict):
-            return ""
+            return "", None
         today = datetime.now(NY_TZ).date()
         notes = []
+        earn_days = None
         edates = cal.get("Earnings Date") or []
-        future_ed = [d.date() if hasattr(d, "date") else d for d in edates]
-        future_ed = [d for d in future_ed if d >= today]
+        future_ed = [d.date() if isinstance(d, datetime) else d for d in edates]
+        future_ed = [d for d in future_ed if isinstance(d, date) and d >= today]
         if future_ed:
             nearest = min(future_ed)
-            dl = (nearest - today).days
-            if dl <= 14:
-                notes.append(f"Звіт через {dl} дн. ({nearest})")
+            earn_days = (nearest - today).days
+            if earn_days <= 14:
+                notes.append(f"Звіт через {earn_days} дн. ({nearest})")
         ex_div = cal.get("Ex-Dividend Date")
         if ex_div:
-            exd = ex_div.date() if hasattr(ex_div, "date") else ex_div
+            exd = ex_div.date() if isinstance(ex_div, datetime) else ex_div
             dl_div = (exd - today).days
             if 0 <= dl_div <= 7:
                 notes.append(f"Ex-Div через {dl_div} дн.")
-        return "; ".join(notes)
+        return "; ".join(notes), earn_days
     except Exception:
-        return ""
+        return "", None
 
 
-def get_stock_events_and_52w(ticker: str, df: pd.DataFrame, price: float, is_etf: bool = False) -> str:
+def get_stock_events_and_52w(ticker: str, df: pd.DataFrame, price: float, is_etf: bool = False) -> tuple[str, int | None]:
     notes = []
+    earn_days = None
     if not is_etf:
-        cal_note = get_stock_calendar_note(ticker)
+        cal_note, earn_days = get_stock_calendar_note(ticker)
         if cal_note:
             notes.append(cal_note)
     try:
@@ -947,7 +1261,281 @@ def get_stock_events_and_52w(ticker: str, df: pd.DataFrame, price: float, is_etf
             notes.append("біля 52W мін")
     except Exception:
         pass
-    return "; ".join(notes)
+    return "; ".join(notes), earn_days
+
+
+# ---------- Звіти та прогнози аналітиків (акції) ----------
+
+_FUND_CACHE: dict[str, tuple[float, dict]] = {}
+_FUND_CACHE_TTL = 3 * 3600
+_SEC_CIK: dict[str, int] | None = None
+_SEC_LOCK = threading.Lock()
+
+
+def _num(val) -> float | None:
+    try:
+        f = float(val)
+        return None if math.isnan(f) or math.isinf(f) else f
+    except (TypeError, ValueError):
+        return None
+
+
+def _yf_attr(t, name: str):
+    for attempt in range(2):
+        try:
+            return getattr(t, name)
+        except Exception as exc:
+            if "locked" in str(exc).lower() and attempt == 0:
+                time.sleep(1.0)
+                continue
+            print(f"[WARN] yfinance {t.ticker}.{name}: {safe(exc)}")
+            return None
+    return None
+
+
+def sec_cik_for(ticker: str) -> int | None:
+    global _SEC_CIK
+    with _SEC_LOCK:
+        if _SEC_CIK is None:
+            data = None
+            try:
+                if SEC_TICKERS_FILE.exists() and time.time() - SEC_TICKERS_FILE.stat().st_mtime < 7 * 86400:
+                    data = json.loads(SEC_TICKERS_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                data = None
+            if data is None:
+                try:
+                    r = requests.get("https://www.sec.gov/files/company_tickers.json", headers={"User-Agent": SEC_USER_AGENT}, timeout=15)
+                    if r.ok:
+                        data = r.json()
+                        try:
+                            DATA_DIR.mkdir(parents=True, exist_ok=True)
+                            SEC_TICKERS_FILE.write_text(r.text, encoding="utf-8")
+                        except Exception:
+                            pass
+                    else:
+                        print(f"[WARN] SEC tickers: HTTP {r.status_code}")
+                except Exception as exc:
+                    print(f"[WARN] SEC tickers error: {safe(exc)}")
+            if not data:
+                return None  # не кешуємо невдачу — спробуємо при наступному виклику
+            _SEC_CIK = {str(v.get("ticker", "")).upper(): int(v["cik_str"]) for v in data.values() if v.get("cik_str")}
+        return _SEC_CIK.get(ticker.upper().replace(".", "-"))
+
+
+def fetch_sec_earnings_8k(ticker: str, max_age_days: int = 120) -> dict | None:
+    """Останній 8-K з Item 2.02 (Results of Operations) — першоджерело квартального звіту."""
+    cik = sec_cik_for(ticker)
+    if not cik:
+        return None
+    try:
+        r = requests.get(f"https://data.sec.gov/submissions/CIK{cik:010d}.json", headers={"User-Agent": SEC_USER_AGENT}, timeout=15)
+        if not r.ok:
+            return None
+        rec = (r.json().get("filings") or {}).get("recent") or {}
+        forms, dates = rec.get("form") or [], rec.get("filingDate") or []
+        items, accs = rec.get("items") or [], rec.get("accessionNumber") or []
+        today = datetime.now(NY_TZ).date()
+        for i, form in enumerate(forms):
+            if i >= len(dates) or i >= len(accs):
+                break
+            age = (today - date.fromisoformat(dates[i])).days
+            if age > max_age_days:
+                break  # список відсортовано від нових до старих
+            if form in ("8-K", "8-K/A") and "2.02" in str(items[i] if i < len(items) else ""):
+                acc = accs[i]
+                return {
+                    "date": dates[i],
+                    "url": f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc.replace('-', '')}/{acc}-index.htm",
+                }
+    except Exception as exc:
+        print(f"[WARN] SEC submissions {ticker}: {safe(exc)}")
+    return None
+
+
+def fetch_stock_fundamentals(ticker: str) -> dict:
+    cached = _FUND_CACHE.get(ticker)
+    if cached and time.time() - cached[0] < _FUND_CACHE_TTL:
+        return cached[1]
+
+    t = yf.Ticker(ticker)
+    f: dict = {}
+    today = datetime.now(NY_TZ).date()
+
+    # 1. Останній звіт: факт EPS проти консенсусу
+    ed = _yf_attr(t, "earnings_dates")
+    if isinstance(ed, pd.DataFrame) and not ed.empty and "Reported EPS" in ed.columns:
+        past = ed.dropna(subset=["Reported EPS"]).sort_index()
+        if not past.empty:
+            ix, row = past.index[-1], past.iloc[-1]
+            rep_date = ix.date() if hasattr(ix, "date") else ix
+            f["report_date"] = rep_date.isoformat()
+            f["days_since_report"] = (today - rep_date).days
+            f["eps_actual"] = _num(row.get("Reported EPS"))
+            f["eps_estimate"] = _num(row.get("EPS Estimate"))
+            f["eps_surprise_pct"] = _num(row.get("Surprise(%)"))
+    if f.get("eps_actual") is None:
+        eh = _yf_attr(t, "earnings_history")
+        if isinstance(eh, pd.DataFrame) and not eh.empty:
+            row = eh.sort_index().iloc[-1]
+            f["eps_actual"] = _num(row.get("epsActual"))
+            f["eps_estimate"] = _num(row.get("epsEstimate"))
+            sp = _num(row.get("surprisePercent"))
+            f["eps_surprise_pct"] = round(sp * 100, 2) if sp is not None else None
+    if f.get("eps_surprise_pct") is None and f.get("eps_actual") is not None and f.get("eps_estimate"):
+        f["eps_surprise_pct"] = round((f["eps_actual"] - f["eps_estimate"]) / abs(f["eps_estimate"]) * 100, 2)
+
+    # 2. Зміна консенсус-прогнозу EPS за 30 днів і кількість переглядів
+    tr = _yf_attr(t, "eps_trend")
+    if isinstance(tr, pd.DataFrame):
+        for period in ("0y", "0q"):
+            if period not in tr.index:
+                continue
+            cur, ago = _num(tr.loc[period].get("current")), _num(tr.loc[period].get("30daysAgo"))
+            if cur is not None and ago is not None and ago > 0:
+                f["eps_rev_30d_pct"] = round((cur / ago - 1) * 100, 1)
+                f["eps_rev_period"] = "рік" if period == "0y" else "квартал"
+                break
+    rv = _yf_attr(t, "eps_revisions")
+    if isinstance(rv, pd.DataFrame):
+        for period in ("0y", "0q"):
+            if period in rv.index:
+                up, down = _num(rv.loc[period].get("upLast30days")), _num(rv.loc[period].get("downLast30days"))
+                if up is not None and down is not None:
+                    f["rev_up_30d"], f["rev_down_30d"] = int(up), int(down)
+                    break
+
+    # 3. Дії аналітиків за 14 днів
+    ud = _yf_attr(t, "upgrades_downgrades")
+    if isinstance(ud, pd.DataFrame) and not ud.empty:
+        idx = pd.to_datetime(ud.index)
+        if idx.tz is not None:
+            idx = idx.tz_localize(None)
+        recent = ud[idx >= pd.Timestamp(datetime.now() - timedelta(days=14))]
+        action = recent.get("Action", pd.Series(dtype=str)).astype(str).str.lower()
+        pt_act = recent.get("priceTargetAction", pd.Series(dtype=str)).astype(str).str.lower()
+        f["analyst_up_14d"] = int((action == "up").sum())
+        f["analyst_down_14d"] = int((action == "down").sum())
+        f["pt_raise_14d"] = int((pt_act == "raises").sum())
+        f["pt_cut_14d"] = int((pt_act == "lowers").sum())
+        notes = []
+        for gd, r in recent.head(4).iterrows():
+            cur_pt, prior_pt = _num(r.get("currentPriceTarget")), _num(r.get("priorPriceTarget"))
+            pt = f", ціль {prior_pt:g}->{cur_pt:g}" if cur_pt and prior_pt else (f", ціль {cur_pt:g}" if cur_pt else "")
+            grade = f"{r.get('FromGrade') or '—'}->{r.get('ToGrade') or '—'}"
+            notes.append(f"{pd.Timestamp(gd).date()} {r.get('Firm')}: {grade}{pt}")
+        f["analyst_notes"] = notes
+
+    # 4. Ріст виручки і консенсус-ціль
+    info = _yf_attr(t, "info") or {}
+    f["revenue_growth"] = _num(info.get("revenueGrowth"))
+    f["target_mean"] = _num(info.get("targetMeanPrice"))
+    f["analyst_count"] = int(_num(info.get("numberOfAnalystOpinions")) or 0)
+
+    # 5. Першоджерело: 8-K Item 2.02 у SEC EDGAR
+    f["sec_8k"] = fetch_sec_earnings_8k(ticker)
+
+    _FUND_CACHE[ticker] = (time.time(), f)
+    return f
+
+
+def assess_growth_thesis(f: dict, price: float) -> dict:
+    """Теза росту лише з перевірених даних: звіт, перегляд прогнозів, дії аналітиків.
+    state: 'ріст' | 'проти' | 'нейтрально'."""
+    pro, con = [], []
+    score = 0
+    report_based = False
+    miss = False
+
+    sp, days = f.get("eps_surprise_pct"), f.get("days_since_report")
+    recent_report = days is not None and days <= 45
+    beat = recent_report and sp is not None and sp >= 3.0
+    if recent_report and sp is not None:
+        eps_txt = f"EPS {f['eps_actual']:g} проти прогнозу {f['eps_estimate']:g}" if f.get("eps_estimate") is not None else "EPS"
+        if beat:
+            score += 2
+            report_based = True
+            pro.append(f"звіт {f['report_date']}: {eps_txt} ({sp:+.1f}%)")
+        elif sp <= -3.0:
+            score -= 2
+            miss = True
+            con.append(f"звіт {f['report_date']}: {eps_txt} ({sp:+.1f}%)")
+
+    rg = f.get("revenue_growth")
+    if rg is not None:
+        if rg >= 0.10:
+            score += 1
+            pro.append(f"виручка {rg * 100:+.0f}% р/р")
+        elif rg < 0:
+            score -= 1
+            con.append(f"виручка {rg * 100:+.0f}% р/р")
+
+    rev, up, down = f.get("eps_rev_30d_pct"), f.get("rev_up_30d"), f.get("rev_down_30d")
+    rev_signal = 0
+    if rev is not None and abs(rev) >= 1.0:
+        rev_signal = 1 if rev > 0 else -1
+    elif up is not None and down is not None and abs(up - down) >= 3:
+        rev_signal = 1 if up > down else -1
+    if rev_signal:
+        parts = []
+        if rev is not None:
+            parts.append(f"консенсус EPS ({f.get('eps_rev_period', 'рік')}) за 30 дн. {rev:+.1f}%")
+        if up is not None and down is not None:
+            parts.append(f"переглядів вгору {up}, вниз {down}")
+        (pro if rev_signal > 0 else con).append("; ".join(parts))
+        score += rev_signal
+        report_based = report_based or rev_signal > 0
+
+    net = (f.get("analyst_up_14d", 0) + f.get("pt_raise_14d", 0)) - (f.get("analyst_down_14d", 0) + f.get("pt_cut_14d", 0))
+    if abs(net) >= 2:
+        txt = (
+            f"аналітики за 14 дн.: рейтинг вгору {f.get('analyst_up_14d', 0)}/вниз {f.get('analyst_down_14d', 0)}, "
+            f"ціль вгору {f.get('pt_raise_14d', 0)}/вниз {f.get('pt_cut_14d', 0)}"
+        )
+        (pro if net > 0 else con).append(txt)
+        score += 1 if net > 0 else -1
+
+    tgt, n = f.get("target_mean"), f.get("analyst_count", 0)
+    if tgt and price > 0 and n >= 8:
+        upside = (tgt / price - 1) * 100
+        if upside >= 15:
+            score += 1
+            pro.append(f"середня ціль аналітиків {tgt:.2f} ({upside:+.0f}%, {n} аналітиків)")
+        elif upside < 0:
+            score -= 1
+            con.append(f"ціна вища за середню ціль аналітиків {tgt:.2f} ({upside:+.0f}%)")
+
+    if score >= 3 and report_based and not miss:
+        state, kind = "ріст", ("ЗВІТ" if beat else "ПРОГНОЗИ")
+    elif score <= -2:
+        state, kind = "проти", None
+    else:
+        state, kind = "нейтрально", None
+    return {"state": state, "kind": kind, "score": score, "pro": pro, "con": con, "miss": miss}
+
+
+def fundamentals_facts(f: dict, price: float) -> list[str]:
+    """Короткі факти для Telegram і промпту (тільки дані, без інтерпретацій)."""
+    parts = []
+    if f.get("eps_actual") is not None and f.get("eps_estimate") is not None:
+        when = f"звіт {f['report_date']}" if f.get("report_date") else "останній звіт"
+        sp = f.get("eps_surprise_pct")
+        parts.append(f"{when}: EPS {f['eps_actual']:g} vs {f['eps_estimate']:g}" + (f" ({sp:+.1f}%)" if sp is not None else ""))
+    if f.get("revenue_growth") is not None:
+        parts.append(f"виручка {f['revenue_growth'] * 100:+.0f}% р/р")
+    if f.get("eps_rev_30d_pct") is not None:
+        rv = f"прогноз EPS 30д {f['eps_rev_30d_pct']:+.1f}%"
+        if f.get("rev_up_30d") is not None:
+            rv += f" (вгору {f['rev_up_30d']}, вниз {f['rev_down_30d']})"
+        parts.append(rv)
+    if any(f.get(k) for k in ("analyst_up_14d", "analyst_down_14d", "pt_raise_14d", "pt_cut_14d")):
+        parts.append(
+            f"аналітики 14д: рейтинг +{f.get('analyst_up_14d', 0)}/-{f.get('analyst_down_14d', 0)}, "
+            f"ціль +{f.get('pt_raise_14d', 0)}/-{f.get('pt_cut_14d', 0)}"
+        )
+    if f.get("target_mean") and price > 0 and f.get("analyst_count"):
+        parts.append(f"сер. ціль {f['target_mean']:.2f} ({(f['target_mean'] / price - 1) * 100:+.0f}%, {f['analyst_count']} ан.)")
+    return parts
 
 
 def calc_ema(series: pd.Series, span: int) -> pd.Series:
@@ -1072,6 +1660,7 @@ def fetch_crypto_metrics(exchange, pair: str, name: str, tk_info: dict | None = 
             "sup_48": r_price(sup_48, price),
             "res_48": r_price(res_48, price),
             "event_warn": "",
+            "earn_days": None,
             "exchange": "KRAKEN",
             "status": classify_setup(price, ema20, ema50, rsi, chg_24h, vol_ratio),
             "order_plan": order_plan,
@@ -1136,6 +1725,7 @@ def fetch_stock_metrics(ticker: str, name: str, exchange_name: str = "") -> dict
         sup_48 = float(plot_df["low"].min())
         res_48 = float(plot_df["high"].max())
         order_plan = calc_order_plan(price, ema20, rsi, atr_pct, sup_48, res_48, chg_1d, "USD")
+        event_warn, earn_days = get_stock_events_and_52w(ticker, df, price, is_etf=(ticker == "SPY"))
 
         return {
             "id": ticker,
@@ -1158,7 +1748,8 @@ def fetch_stock_metrics(ticker: str, name: str, exchange_name: str = "") -> dict
             "vol_ratio": round(vol_ratio, 2),
             "sup_48": round(sup_48, 2),
             "res_48": round(res_48, 2),
-            "event_warn": get_stock_events_and_52w(ticker, df, price, is_etf=(ticker == "SPY")),
+            "event_warn": event_warn,
+            "earn_days": earn_days,
             "exchange": exchange_name,
             "status": classify_setup(price, ema20, ema50, rsi, chg_1d, vol_ratio),
             "order_plan": order_plan,
@@ -1273,10 +1864,11 @@ def dedupe_and_sort_news(items: list[dict], seen: dict[str, float], limit: int =
         if h not in unique:
             unique[h] = it
     ranked = list(unique.values())
+    # Спершу надійність джерела (офіційне > перевірене > неперевірене), потім новизна
     ranked.sort(
         key=lambda x: (
-            0 if item_hash(x["title"]) not in seen else 1,
             x.get("tier", 1),
+            0 if item_hash(x["title"]) not in seen else 1,
             0 if has_high_signal(x["title"], x["summary"]) else 1,
             x["age_h"] if x["age_h"] is not None else 999,
         )
@@ -1297,12 +1889,18 @@ def build_macro_prompt(
     now_str = datetime.now(TZ).strftime("%Y-%m-%d %H:%M %Z")
     actionable_c = [f"{x['id']} ({x['verdict']['status']})" for x in top_crypto if x["verdict"]["show_order"]]
     actionable_s = [f"{x['id']} ({x['verdict']['status']})" for x in top_stocks if x["verdict"]["show_order"]]
+    theses = [
+        f"{x['id']} ({x['verdict'].get('basis')}): {'; '.join((x.get('thesis') or {}).get('pro', [])[:2])}"
+        for x in top_stocks if (x.get("thesis") or {}).get("state") == "ріст"
+    ]
 
     lines = [
-        f"Поточний час: {now_str}. Біржа: Kraken Pro (Польща), бюджет до 100 EUR (малі ордери 25-50 EUR, комісія ~0.4% maker).",
+        f"Поточний час: {now_str}. Біржа: Kraken Pro (Польща).",
         "НЕ СУПЕРЕЧ відібраному списку нижче і НЕ вигадуй гарантій чи цінових прогнозів.",
+        "Спирайся ЛИШЕ на дані нижче. Новини з позначкою НЕПЕРЕВІРЕНО не можуть бути основою висновку.",
         f"Кандидати для перевірки (крипта): {', '.join(actionable_c) if actionable_c else 'Немає (кеш EUR)'}",
         f"Кандидати для перевірки (акції): {', '.join(actionable_s) if actionable_s else 'Немає'}",
+        f"Тези росту зі звітів (акції): {' || '.join(theses) if theses else 'Немає'}",
         "",
         "=== МАЙБУТНІ ПОДІЇ (21 день) ===",
     ]
@@ -1319,12 +1917,15 @@ def build_macro_prompt(
 
     lines.append(
         """
-=== ІНСТРУКЦІЯ (МАКРО ТА КОНТЕКСТ, ДО 1400 СИМВОЛІВ, УКРАЇНСЬКОЮ) ===
+=== ІНСТРУКЦІЯ (МАКРО ТА КОНТЕКСТ, ДО 1600 СИМВОЛІВ, УКРАЇНСЬКОЮ) ===
 1. ПОЛІМАРКЕТ І СЦЕНАРІЇ РЕАКЦІЇ:
-   - По головній найближчій події (ЄЦБ 17.12, ФРС або апгрейд ETH) наведи ймовірність з Polymarket/Kalshi і опиши, як зазвичай реагує ринок у 3 варіантах (очікувано / м'якше / жорсткіше).
-2. КОНТЕКСТ ДЛЯ ТЕСТОВОГО БЮДЖЕТУ (2-3 речення):
-   - Узгодься зі списком кандидатів вище: поясни, чому зараз режим обережності (кеш EUR) або вибіркова перевірка лише окремих активів. Нагадай про вплив комісій Kraken на малих сумах.
-Пиши чистим текстом без * _ #.
+   - Візьми головну найближчу подію зі списку МАЙБУТНІ ПОДІЇ, наведи ймовірність з Polymarket/Kalshi (якщо є в даних) і опиши, як зазвичай реагує ринок у 3 варіантах (очікувано / м'якше / жорсткіше).
+2. ТЕЗИ РОСТУ ЗІ ЗВІТІВ (2-4 речення):
+   - Якщо є тези росту — коротко поясни, на яких фактах зі звітів/прогнозів вони стоять і що з макро може їм завадити. Якщо тез немає — так і напиши.
+3. ЗАГАЛЬНИЙ КОНТЕКСТ (2-3 речення):
+   - Узгодься зі списком кандидатів вище: поясни, чому зараз режим обережності (кеш EUR) або вибіркова перевірка лише окремих активів.
+   - НЕ згадуй бюджет, розмір депозиту чи суми ордерів.
+Кожен факт супроводжуй джерелом у дужках (назва видання/регулятора або "звіт"). Пиши чистим текстом без * _ #.
 """
     )
     return "\n".join(lines)
@@ -1332,20 +1933,40 @@ def build_macro_prompt(
 
 def build_rationale_prompt(selected_assets: list[dict], news_map: dict[str, list[dict]], seen: dict[str, float]) -> str:
     lines = [
-        "Для КОЖНОГО активу нижче напиши рівно 1 рядок стислого розбору (без зміни статусу!).",
-        "Формат СТРОГО: ТИКЕР | що сталося в новинах/техніці та чому це важливо (головний фактор і ризик, БЕЗ вигадування цільової ціни).",
-        "Якщо новин немає — так і вкажи, спираючись лише на техніку і рівні. Без * _ #.",
+        "Для КОЖНОГО активу нижче напиши рівно 1 рядок стислого розбору (статус НЕ змінюй!).",
+        "Формат СТРОГО: ТИКЕР | розбір.",
+        "Правила:",
+        "- Якщо статус починається з 'ТЕЗА РОСТУ' — сформулюй припущення про ріст через 1-2 конкретні факти з блоку 'Звіти' "
+        "(дата звіту, surprise EPS, перегляд прогнозів, дії аналітиків) і назви головний ризик.",
+        "- Використовуй ЛИШЕ факти з даних нижче, після кожного факту вкажи джерело в дужках: (звіт), (SEC 8-K), (аналітики) або назву видання.",
+        "- Новини з позначкою НЕПЕРЕВІРЕНО не можуть бути основою тези — максимум згадка як чутка.",
+        "- Не вигадуй цільових цін; дозволено лише середню ціль аналітиків, якщо вона є в даних.",
+        "- Якщо підтверджень зі звітів чи перевірених джерел немає — прямо напиши 'підтверджень зі звітів немає' і опиши лише техніку.",
+        "Без * _ #.",
         "",
     ]
     for m in selected_assets:
         v = m["verdict"]
         n_list = news_map.get(m["id"], [])
-        n_txt = " // ".join(format_news_item(it, seen) for it in n_list) if n_list else "Свіжих новин за 72 год немає"
+        n_txt = " // ".join(format_news_item(it, seen) for it in n_list) if n_list else "Свіжих новин немає"
         rel = f" | {m['rel_strength']}" if m.get("rel_strength") else ""
         ev = f" | {m['event_warn']}" if m.get("event_warn") else ""
+        fund = ""
+        if m["category"] == "stock":
+            f = m.get("fundamentals") or {}
+            facts = fundamentals_facts(f, m["price"])
+            sec = f.get("sec_8k")
+            if sec:
+                facts.append(f"SEC 8-K (результати) від {sec['date']}")
+            if f.get("analyst_notes"):
+                facts.append("останні дії аналітиків: " + "; ".join(f["analyst_notes"][:3]))
+            th = m.get("thesis") or {}
+            fund = f" | Звіти: {'; '.join(facts) if facts else 'немає даних'}"
+            if th:
+                fund += f" | Оцінка звітів: {th.get('state')} (за: {'; '.join(th.get('pro', [])) or '—'}; проти: {'; '.join(th.get('con', [])) or '—'})"
         lines.append(
             f"- {m['id']} | СТАТУС: {v['status']} ({v['tag']}) | "
-            f"Ціна {m['price']} {m['currency']} | 24h/1D {m['chg_short']}%{rel} | RSI {m['rsi']}{ev} | Новини: {n_txt}"
+            f"Ціна {m['price']} {m['currency']} | 24h/1D {m['chg_short']}%{rel} | RSI {m['rsi']}{ev}{fund} | Новини: {n_txt}"
         )
     return "\n".join(lines)
 
@@ -1368,7 +1989,9 @@ def format_final_recommendations_html(
     top_stocks: list[dict],
     rationales: dict[str, str],
     now_label: str,
+    news_map: dict[str, list[dict]] | None = None,
 ) -> str:
+    news_map = news_map or {}
     lines = [f"<b>КАНДИДАТИ ДЛЯ ПЕРЕВІРКИ (ОРІЄНТОВНІ РІВНІ, {esc(now_label)})</b>\n"]
 
     def render_group(title: str, items: list[dict], is_crypto: bool) -> None:
@@ -1387,6 +2010,13 @@ def format_final_recommendations_html(
             lines.append(
                 f"\n<b>{idx}. {esc(m['id'])}</b>{tv_badge}{early_badge} — <b>{esc(v['status'])}</b> ({esc(v['tag'])})"
             )
+            if not is_crypto:
+                f = m.get("fundamentals") or {}
+                facts = fundamentals_facts(f, m["price"])
+                sec = f.get("sec_8k")
+                sec_link = f' | <a href="{esc(sec["url"])}">SEC 8-K {esc(sec["date"])}</a>' if sec else ""
+                if facts or sec_link:
+                    lines.append(f"   <b>Звіти:</b> {esc(' | '.join(facts) or 'немає даних')}{sec_link}")
             reason = rationales.get(m["id"].upper()) or rationales.get(m["base"].upper())
             if reason:
                 lines.append(f"   {esc(reason)}")
@@ -1394,10 +2024,13 @@ def format_final_recommendations_html(
                 lines.append(f"   <b>Евристичний план:</b> {esc(m['order_plan']['summary'])} | {l1} | {l2}")
             else:
                 lines.append(f"   Ціна: {m['price']} {esc(m['currency'])} ({m['chg_short']:+.1f}%) | RSI {m['rsi']} | {l1} | {l2}")
+            src = news_links_html(news_map.get(m["id"], []))
+            if src:
+                lines.append(f"   Джерела: {src}")
 
-    render_group("1. КРИПТОВАЛЮТИ ТА АЛЬТКОЇНИ (до 10 на Kraken EUR)", top_crypto, is_crypto=True)
+    render_group("1. АКЦІЇ США: ТЕЗИ ЗІ ЗВІТІВ І КАНДИДАТИ (до 10)", top_stocks, is_crypto=False)
     lines.append("")
-    render_group("2. АКЦІЇ США (до 10)", top_stocks, is_crypto=False)
+    render_group("2. КРИПТОВАЛЮТИ ТА АЛЬТКОЇНИ (до 10 на Kraken EUR)", top_crypto, is_crypto=True)
     return "\n".join(lines)
 
 
@@ -1407,6 +2040,7 @@ def build_reference_html(
     polymarket_odds: list[str],
     tv_warnings: list[str],
     journal_entries: list[dict],
+    macro_sources: list[dict] | None = None,
 ) -> str:
     lines = ["<b>--- МАЙБУТНІ РИЗИКИ ТА ПОДІЇ ---</b>"]
     for r in (upcoming_events[:6] or ["Найближчими тижнями великих календарних подій немає."]):
@@ -1424,6 +2058,14 @@ def build_reference_html(
     lines.append("\n<b>--- ПОЛІМАРКЕТ / КАЛШІ ---</b>")
     for p in (polymarket_odds[:6] or ["Немає активних даних."]):
         lines.append(f"- {esc(p)}")
+
+    if macro_sources:
+        lines.append("\n<b>--- ДЖЕРЕЛА МАКРО-РОЗБОРУ ---</b>")
+        for it in macro_sources[:8]:
+            link = safe_link(it.get("link"))
+            title = esc(clean_text(it["title"], 110))
+            title_html = f'<a href="{esc(link)}">{title}</a>' if link else title
+            lines.append(f"- {esc(it.get('source') or '')} {esc(age_label(it.get('age_h')))}: {title_html}")
 
     lines.append("\n<b>--- ЖУРНАЛ ПЕРЕВІРКИ (ОСТАННІ СИГНАЛИ) ---</b>")
     lines.append(esc(format_journal_summary(journal_entries, limit=4)))
@@ -1587,6 +2229,9 @@ def run_stats_command() -> None:
         stat_line("Через 3 дні", done_3d),
         stat_line("Через 7 днів", done_7d),
         "",
+        f"<b>Евристичний план за причиною сигналу (вікно {JOURNAL_MAX_HOLD_DAYS} дн.):</b>",
+        *[esc(x) for x in journal_basis_stats(entries)],
+        "",
         "<b>Останні 10 записів:</b>",
         esc(format_journal_summary(entries, limit=10)),
     ]
@@ -1606,6 +2251,7 @@ def run_early_watch(manual: bool = False) -> None:
         return
 
     candidates = detect_early_breakout_candidates(exchange, kraken_tickers, limit_pairs=35)
+    project_news = fetch_official_project_news() if candidates else []
     now_ts = time.time()
     fresh_hits = [c for c in candidates if manual or (now_ts - seen.get(f"early:{c['id']}", 0) >= 12 * 3600)]
 
@@ -1615,17 +2261,22 @@ def run_early_watch(manual: bool = False) -> None:
         return
 
     lines = [f"<b>РАННІ СИГНАЛИ 'ДО СТРИБКА' ({esc(datetime.now(TZ).strftime('%d.%m %H:%M'))})</b>\n"]
-    prompt_lines = ["Коротко поясни по кожній монеті, що відбувається в новинах/техніці та головний ризик (2-3 речення). Чистий текст без * _ #:\n"]
+    prompt_lines = [
+        "Коротко поясни по кожній монеті, що відбувається в новинах/техніці та головний ризик (2-3 речення). "
+        "Спирайся лише на дані нижче; новини з позначкою НЕПЕРЕВІРЕНО — лише як чутки; біля факту вказуй джерело в дужках. "
+        "Чистий текст без * _ #:\n"
+    ]
 
     for c in fresh_hits:
-        q1 = f'"{c["name"]}" OR ("{c["base"]}" crypto)'
-        q2 = f'"{c["name"]}" crypto' if c["name"].lower() != c["base"].lower() else f'"{c["base"]}" crypto'
+        q1, q2 = crypto_news_queries(c["name"], c["base"])
+        google = fetch_google_news(q1, trusted_only=True, limit=5) + fetch_google_news(q2, trusted_only=False, limit=6, raw_mode=True)
         news = dedupe_and_sort_news(
-            fetch_google_news(q1, trusted_only=True, limit=3) + fetch_google_news(q2, trusted_only=False, limit=4, raw_mode=True),
+            match_project_news(project_news, c["base"], c["name"]) + filter_relevant(google, c["base"], c["name"]),
             seen, limit=4,
         )
         verdict = compute_final_verdict(c, None, news, early_reason=c["early_reason"])
-        news_str = " // ".join(n["title"] for n in news) if news else "Свіжих новин немає"
+        news_str = " // ".join(format_news_item(n, seen) for n in news) if news else "Свіжих новин немає"
+        src_html = news_links_html(news)
         tv_l = f'<a href="{tv_crypto_url(c["id"])}">TV</a>'
         kr_l = f'<a href="{kraken_trade_url(c["id"])}">Kraken</a>'
         lines.append(
@@ -1633,7 +2284,8 @@ def run_early_watch(manual: bool = False) -> None:
             f"Тригер: {esc(c['early_reason'])}\n"
             f"Ціна: {c['price']} EUR | RSI {c['rsi']} | ATR {c['atr_pct']}%\n"
             + (f"Евристика: {esc(c['order_plan']['summary'])}\n" if verdict["show_order"] else "")
-            + f"Новини: {esc(news_str)}\n"
+            + f"Новини: {esc(' // '.join(n['title'] for n in news) if news else 'Свіжих новин немає')}\n"
+            + (f"Джерела: {src_html}\n" if src_html else "")
             + f"Посилання: {tv_l} | {kr_l}\n"
         )
         prompt_lines.append(f"- {c['id']} ({verdict['status']}): {c['early_reason']} | Новини: {news_str}")
@@ -1693,6 +2345,8 @@ def run_scan() -> None:
         if e["id"] not in crypto_map:
             crypto_map[e["id"]] = e
 
+    project_news = fetch_official_project_news()
+
     stock_targets = [(a["ticker"], a["name"], "") for a in STOCK_ASSETS]
     known_stock_ids = {a["ticker"] for a in STOCK_ASSETS}
     for s in tv_stocks[:7]:
@@ -1701,9 +2355,9 @@ def run_scan() -> None:
 
     with ThreadPoolExecutor(max_workers=7) as ex:
         def fetch_crypto_news_task(m: dict):
-            q1 = f'"{m["name"]}" OR ("{m["base"]}" crypto)'
-            q2 = f'"{m["name"]}" crypto' if m["name"].lower() != m["base"].lower() else f'"{m["base"]}" crypto'
-            raw = fetch_google_news(q1, trusted_only=True, limit=3) + fetch_google_news(q2, trusted_only=False, limit=3, raw_mode=True)
+            q1, q2 = crypto_news_queries(m["name"], m["base"])
+            google = fetch_google_news(q1, trusted_only=True, limit=5) + fetch_google_news(q2, trusted_only=False, limit=5, raw_mode=True)
+            raw = match_project_news(project_news, m["base"], m["name"]) + filter_relevant(google, m["base"], m["name"])
             return m["id"], raw
 
         for sym, raw in ex.map(fetch_crypto_news_task, list(crypto_map.values())):
@@ -1714,9 +2368,12 @@ def run_scan() -> None:
         def fetch_stock_full_task(target):
             tk, nm, exch = target
             m = fetch_stock_metrics(tk, nm, exchange_name=exch)
+            if m and tk != "SPY":
+                m["fundamentals"] = fetch_stock_fundamentals(tk)
+                m["thesis"] = assess_growth_thesis(m["fundamentals"], m["price"])
             yf_n = fetch_stock_yf_trusted_news(tk, limit=3)
-            g_n = fetch_google_news(f'"{tk}" OR "{nm}"', trusted_only=True, limit=3)
-            comb = yf_n + g_n or fetch_google_news(f'"{tk}" stock', trusted_only=False, limit=2)
+            g_n = filter_relevant(fetch_google_news(f'"{tk}" OR "{nm}"', trusted_only=True, limit=5), tk, nm)
+            comb = yf_n + g_n or filter_relevant(fetch_google_news(f'"{tk}" stock', trusted_only=False, limit=4), tk, nm)
             return m, tk, comb
 
         for m, tk, raw in ex.map(fetch_stock_full_task, stock_targets):
@@ -1734,7 +2391,9 @@ def run_scan() -> None:
     all_metrics_by_id = {m["id"]: m for m in all_crypto + all_stocks}
     enrich_relative_strength(all_crypto + all_stocks)
 
-    upcoming_events, nearest_macro_days = get_upcoming_events(days_ahead=21)
+    upcoming_events, nearest_macro_days, calendar_warn = get_upcoming_events(days_ahead=21)
+    if calendar_warn:
+        tv_warnings.append(calendar_warn)
 
     for m in all_crypto:
         tv_it = tv_crypto_by_id.get(m["id"])
@@ -1760,7 +2419,7 @@ def run_scan() -> None:
     top_crypto = all_crypto[:10]
     top_stocks = stocks_no_spy[:10]
 
-    journal_entries = update_and_log_journal(top_crypto + top_stocks, all_metrics_by_id, kraken_tickers)
+    journal_entries = update_and_log_journal(top_crypto + top_stocks, all_metrics_by_id, kraken_tickers, exchange)
 
     official_macro = fetch_official_macro_news(max_age_hours=72.0)
     crypto_catalysts = dedupe_and_sort_news(
@@ -1798,8 +2457,11 @@ def run_scan() -> None:
         print(f"[ERROR] Gemini rationale error: {safe(exc)}")
 
     now_label = datetime.now(TZ).strftime("%d.%m %H:%M")
-    final_reco_html = format_final_recommendations_html(top_crypto, top_stocks, rationales, now_label)
-    reference_html = build_reference_html(base_metrics, upcoming_events, polymarket_odds, tv_warnings, journal_entries)
+    final_reco_html = format_final_recommendations_html(top_crypto, top_stocks, rationales, now_label, news_map)
+    reference_html = build_reference_html(
+        base_metrics, upcoming_events, polymarket_odds, tv_warnings, journal_entries,
+        macro_sources=official_macro + crypto_catalysts,
+    )
 
     send_telegram_photo(crypto_png, f"Графіки Крипта 4h ({now_label})")
     send_telegram_photo(stock_png, f"Графіки Акції 1D ({now_label})")
@@ -1904,7 +2566,8 @@ def poll_telegram_commands(offset: int) -> int:
                 "/scan — повний AI-звіт і кандидати для перевірки\n"
                 "/early — пошук монет ДО стрибка (топ-35 пар Kraken)\n"
                 "/price — швидкі ціни, RSI та лінки (~3 сек)\n"
-                "/stats — статистика журналу перевірки за 1/3/7 днів\n"
+                "/stats — журнал: дохідність за 1/3/7 днів і результат плану (ціль/стоп) за причиною сигналу\n"
+                "Пріоритет у звіті: тези росту зі звітів (EPS, перегляди прогнозів, аналітики, SEC 8-K), далі технічні кандидати\n"
                 f"Автозвіт: {', '.join(SCAN_HOURS)} | Тихий детектор: кожні {EARLY_CHECK_MINUTES} хв"
             )
         if run_stats and not run_full:
@@ -1915,7 +2578,7 @@ def poll_telegram_commands(offset: int) -> int:
             send_telegram_text("Перевіряю топ-35 пар Kraken EUR на ранні сигнали, ~15 сек...")
             run_early_watch(manual=True)
         if run_full:
-            send_telegram_text("Запускаю скан (кандидати + графіки + журнал перевірки), ~35 сек...")
+            send_telegram_text("Запускаю скан (звіти + кандидати + графіки + журнал перевірки), ~1-2 хв...")
             run_scan()
             offset = max(offset, drain_old_updates())
     except Exception as exc:
